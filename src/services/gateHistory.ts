@@ -206,3 +206,25 @@ export async function fetchArchivePage(from: number, to: number) {
     return json.candles
   } finally {clearTimeout(timer)}
 }
+
+export async function fetchVerifiedArchiveWindow(): Promise<HistoricalResponse> {
+  const from = 1790812800, to = 1792648800, tf = 60
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 30000)
+  try {
+    const response = await fetch(ARCHIVE_BASE + '/bulk?month=202610&symbol=AKE_USDT&from=' + from + '&to=' + to, {signal:controller.signal})
+    if (!response.ok) throw new Error('Archive bulk HTTP ' + response.status)
+    const json = await response.json()
+    return validateVerifiedArchiveWindow(json)
+  } finally {clearTimeout(timer)}
+}
+export function validateVerifiedArchiveWindow(json: any): HistoricalResponse {
+  const from = 1790812800, to = 1792648800, tf = 60
+  if (!json || json.complete !== true || json.symbol !== 'AKE_USDT' || json.month !== '202610' ||
+      !Array.isArray(json.candles) || json.candles.length !== 30600 || json.bad || json.dupes || json.gaps)
+    throw new Error('Incomplete verified archive')
+  const data = convertGateCandles(json.candles, 'GATEIO:AKE_USDT', from, to-1, tf)
+  if (data.length !== 30600 || data.some((bar,i) => bar.time !== from + i*tf))
+    throw new Error('Archive continuity failure')
+  return {data,from,to:to-tf,initialPrices:{'GATEIO:AKE_USDT':data[0].close}}
+}

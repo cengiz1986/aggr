@@ -50,7 +50,7 @@ import historicalService, {
   HistoricalResponse
 } from '@/services/historicalService'
 
-import { isGateFallback, supportsGateTimeframe } from '@/services/gateHistory'
+import { isGateFallback, supportsGateTimeframe, fetchVerifiedArchiveWindow } from '@/services/gateHistory'
 import seriesUtils from '@/components/chart/serieUtils'
 
 import ChartCache, { Chunk } from '@/components/chart/cache'
@@ -97,6 +97,8 @@ import {
 export default class Chart {
   paneId: string
   watermark: string
+  // Explicit isolated replay; no live trade merging or current-market history.
+  archiveResearchMode = new URLSearchParams(location.search).get('archiveResearch') === '1'
 
   chartCache: ChartCache
   chartControl: ChartControl
@@ -1103,6 +1105,7 @@ export default class Chart {
    * @param {Trades[]} trades
    */
   queueTrades(trades) {
+    if (this.archiveResearchMode) return
     Array.prototype.push.apply(this.queuedTrades, trades)
 
     if (!store.state[this.paneId].refreshRate) {
@@ -2427,6 +2430,7 @@ export default class Chart {
    * @param {TimeRange} range range to fetch
    */
   fetch(range?: TimeRange) {
+    if (this.archiveResearchMode) return
     if (!range) {
       this.hasReachedEnd = false
     }
@@ -2577,6 +2581,27 @@ export default class Chart {
    * Split bars into chunks and add to chartCache
    * Render chart once everything is done
    */
+  async loadVerifiedResearchArchive() {
+    if (!this.archiveResearchMode) throw new Error('Research replay must be explicitly enabled')
+    if (this.timeframe !== 60 || this.type !== 'time') throw new Error('Select 1m timeframe')
+    await this.refreshMarkets()
+    if (!this.marketsFilters['GATEIO:AKE_USDT'] ||
+        Object.keys(this.marketsFilters).some(m => m !== 'GATEIO:AKE_USDT' && this.marketsFilters[m]))
+      throw new Error('Select only Gate AKE futures')
+    const chart = this.chartInstance
+    const data = await fetchVerifiedArchiveWindow()
+    if (chart !== this.chartInstance || this.timeframe !== 60) throw new Error('Chart changed during archive load')
+    this.clearQueue()
+    this.clearRecycle()
+    this.chartCache.clear()
+    this.clearData()
+    this.hasReachedEnd = true
+    this.isPrepending = false
+    this.chartCache.saveChunk({from:data.from,to:data.to,bars:data.data})
+    await this.renderAll(true)
+    return {count:data.data.length,from:data.from,to:data.to,renderedRange:this.renderedRange}
+  }
+
   onHistorical(response: HistoricalResponse) {
     const chunk: Chunk = {
       from: response.from,
@@ -2594,6 +2619,7 @@ export default class Chart {
   }
 
   async fetchMore(visibleLogicalRange) {
+    if (this.archiveResearchMode) return
     if (!visibleLogicalRange || !this.activeRenderer || !this.chartCache.cacheRange.from) return
     const logicalRangeId = `${visibleLogicalRange.from},${visibleLogicalRange.to}`
 
@@ -2679,6 +2705,7 @@ export default class Chart {
   }
 
   trimChart() {
+    if (this.archiveResearchMode) return
     if (Date.now() > this._timeToRecycle) {
       const visibleRange = this.getVisibleRange() as TimeRange
 

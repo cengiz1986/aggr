@@ -16,5 +16,23 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node --check research/gate-archive-worker.mjs
-      - run: node --test tests/gate-history.test.cjs tests/gate-archive.test.cjs
+      - run: node --test tests/gate-history.test.cjs tests/gate-archive.test.cjs tests/gate-archive-expanded.test.cjs
       - run: npm run build -- --mode github
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cino-archive-research-web
+          path: dist
+  browser-replay:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cino-archive-research-web
+          path: /tmp/cino-web/aggr
+      - run: npm install --prefix /tmp/cino-browser --no-package-lock playwright@1.51.1
+      - run: |
+          python3 -m http.server 8765 --directory /tmp/cino-web >/tmp/cino-http.log 2>&1 &
+          node research/archive-browser-test.cjs
