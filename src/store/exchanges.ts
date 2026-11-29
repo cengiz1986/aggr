@@ -20,7 +20,7 @@ const state = supportedExchanges.reduce(
   (exchangesState: ExchangesState, id: string) => {
     exchangesState[id] = {
       disabled:
-        /CRYPTOCOM|BITMART|HITBTC|MEXC|ASTER|PHEMEX|BINANCE_US|GATEIO/.test(id)
+        /CRYPTOCOM|BITMART|HITBTC|MEXC|ASTER|PHEMEX|BINANCE_US/.test(id)
     }
 
     return exchangesState

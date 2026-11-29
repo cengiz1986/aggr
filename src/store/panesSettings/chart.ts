@@ -420,7 +420,7 @@ const actions = {
     commit('TOGGLE_MARKET')
   },
   setTimeframe({ rootState, commit }, timeframe) {
-    if ((window.event as any).shiftKey) {
+    if (window.event && (window.event as any).shiftKey) {
       for (const id in rootState.panes.panes) {
         const type = rootState.panes.panes[id].type
         if (type === 'chart' && rootState[id].timeframe !== timeframe) {

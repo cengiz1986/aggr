@@ -23,20 +23,103 @@ async function getJson(path: string) {
   }
 }
 
-export async function extendHistoryMarkets(native: string[]): Promise<string[]> {
-  const original = Array.isArray(native) ? native : []
-  const catalogs = await Promise.all(['spot', 'futures'].map(type =>
-    getJson('/markets?type=' + type).then(json => {
-      if (!Array.isArray(json.markets)) throw new Error('Invalid Gate catalog')
-      return json.markets.map(item => item.market).filter(m =>
-        typeof m === 'string' && /^GATEIO:[A-Z0-9_.-]+_[A-Z0-9]+(?:-SPOT)?$/.test(m))
-    }).catch(() => [] as string[])
-  ))
-  fallback.clear()
-  for (const list of catalogs) {
-    for (const market of list) if (original.indexOf(market) === -1) fallback.add(market)
+type GateKind = 'spot' | 'futures' | 'btc'
+const kinds: GateKind[] = ['spot', 'futures', 'btc']
+const rawPaths = { spot: '/spot/currency_pairs', futures: '/futures/usdt/contracts', btc: '/futures/btc/contracts' }
+const cache: { [kind: string]: { at: number; rows: any[] } } = {}
+const inflight: { [kind: string]: Promise<any[]> } = {}
+const attempted: { [kind: string]: number } = {}
+const TTL = 5 * 60 * 1000
+const STALE = 24 * 60 * 60 * 1000
+const cacheKey = (kind: GateKind) => 'CINO_GATE_RAW_V1_' + kind
+
+export function validateGateRows(rows: any, kind: GateKind): any[] {
+  if (!Array.isArray(rows)) throw new Error('Invalid Gate catalog')
+  const valid = rows.filter(x => x && (kind === 'spot'
+    ? typeof x.id === 'string' && x.trade_status === 'tradable'
+    : typeof x.name === 'string' && x.in_delisting !== true &&
+      Number.isFinite(Number(x.quanto_multiplier)) && Number(x.quanto_multiplier) > 0 &&
+      (kind === 'futures' ? /_USDT$/.test(x.name) : /_BTC$/.test(x.name))))
+  // A tiny/empty response must not replace a real Spot or USDT-M catalog.
+  if (valid.length < (kind === 'btc' ? 1 : 50)) throw new Error('Incomplete Gate catalog: ' + kind)
+  return valid
+}
+
+function cached(kind: GateKind) {
+  if (!cache[kind]) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(cacheKey(kind)))
+      if (saved && Number.isFinite(saved.at) && Date.now() - saved.at <= STALE)
+        cache[kind] = { at: saved.at, rows: validateGateRows(saved.rows, kind) }
+    } catch (_) { /* storage unavailable */ }
   }
+  const item = cache[kind]
+  return item && Date.now() - item.at <= STALE ? item : null
+}
+
+async function directGate(kind: GateKind) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 7000)
+  try {
+    const response = await fetch('https://api.gateio.ws/api/v4' + rawPaths[kind], {signal: controller.signal})
+    if (!response.ok) throw new Error('Gate direct HTTP ' + response.status)
+    return await response.json()
+  } finally { clearTimeout(timer) }
+}
+
+export function gateCatalogNeedsRefresh() {
+  return (['spot','futures'] as GateKind[]).some(kind => {
+    const item = cached(kind)
+    return (!item || Date.now() - item.at > TTL) && Date.now() - (attempted[kind] || 0) > 30000
+  })
+}
+
+export async function getGateRawProducts(kind: GateKind, force = false): Promise<any[]> {
+  const previous = cached(kind)
+  if (!force && previous && Date.now() - previous.at < TTL) return previous.rows
+  if (inflight[kind]) return inflight[kind]
+  if (!force && Date.now() - (attempted[kind] || 0) < 30000) return previous ? previous.rows : []
+  attempted[kind] = Date.now()
+  inflight[kind] = (async () => {
+    for (const load of [() => getJson('/raw-products?type=' + kind), () => directGate(kind), () => getJson('/raw-products?type=' + kind)]) {
+      try {
+        const rows = validateGateRows(await load(), kind)
+        cache[kind] = {at: Date.now(), rows}
+        try { localStorage.setItem(cacheKey(kind), JSON.stringify(cache[kind])) } catch (_) {}
+        return rows
+      } catch (_) { /* try next verified source */ }
+    }
+    return previous ? previous.rows : []
+  })()
+  try { return await inflight[kind] } finally { delete inflight[kind] }
+}
+
+export async function getGateProductGroups(force = false): Promise<any[][]> {
+  return Promise.all(kinds.map(kind => getGateRawProducts(kind, force)))
+}
+
+export async function extendHistoryMarkets(native: string[]): Promise<string[]> {
+  const original = Array.isArray(native) ? native.filter(m => !fallback.has(m)) : []
+  const groups = await Promise.all((['spot','futures'] as GateKind[]).map(kind => getGateRawProducts(kind)))
+  const list = groups[0].map(x => 'GATEIO:' + x.id + '-SPOT').concat(groups[1].map(x => 'GATEIO:' + x.name))
+  fallback.clear()
+  for (const market of list) if (original.indexOf(market) === -1) fallback.add(market)
   return Array.from(new Set(original.concat(Array.from(fallback))))
+}
+
+export function planGatePages(from: number, to: number, tf: number, now = Date.now()) {
+  if (!Number.isFinite(tf) || tf <= 0 || !Number.isFinite(from) || !Number.isFinite(to)) return []
+  const first = Math.ceil(from / 1000 / tf) * tf
+  const last = Math.min(Math.ceil(to / 1000) - 1, Math.floor(now / 1000 / tf) * tf - 1)
+  const pages: {from: number; to: number}[] = []
+  let end = last
+  // Limit explicit history requests to 31,000 bars, newest pages first.
+  while (end >= first && pages.length < 31) {
+    const start = Math.max(first, Math.floor(end / tf) * tf - 999 * tf)
+    pages.push({from: start, to: end})
+    end = start - 1
+  }
+  return pages
 }
 
 export function closedRange(from: number, to: number, tf: number, now = Date.now()) {
@@ -63,17 +146,25 @@ export function convertGateCandles(candles: any[], market: string, from: number,
 }
 
 export async function fetchGateHistory(from: number, to: number, timeframe: number, markets: string[]): Promise<HistoricalResponse> {
-  const range = closedRange(from, to, timeframe)
-  if (!range || !supportsGateTimeframe(timeframe)) throw new Error('Gate history: unsupported or empty range')
+  const pages = planGatePages(from, to, timeframe)
+  if (!pages.length || !supportsGateTimeframe(timeframe)) throw new Error('Gate history: unsupported or empty range')
   const lists = await Promise.all(markets.map(async market => {
     if (!isGateFallback(market)) return [] as Bar[]
     const pair = market.slice('GATEIO:'.length)
     const spot = pair.endsWith('-SPOT')
     const symbol = spot ? pair.slice(0, -5) : pair
-    const query = new URLSearchParams({type: spot ? 'spot' : 'futures', symbol, interval: intervals[timeframe], from: String(range.from), to: String(range.to)})
-    const data = await getJson('/candles?' + query.toString())
-    if (!Array.isArray(data.candles)) throw new Error('Invalid Gate candles')
-    return convertGateCandles(data.candles, market, range.from, range.to, timeframe)
+    const bars = new Map<number, Bar>()
+    for (const range of pages) {
+      const query = new URLSearchParams({type: spot ? 'spot' : 'futures', symbol, interval: intervals[timeframe], from: String(range.from), to: String(range.to)})
+      let data
+      try { data = await getJson('/candles?' + query.toString()) }
+      catch (_) { data = await getJson('/candles?' + query.toString()) }
+      if (!Array.isArray(data.candles)) throw new Error('Invalid Gate candles')
+      const batch = convertGateCandles(data.candles, market, range.from, range.to, timeframe)
+      if (!batch.length) break
+      for (const bar of batch) bars.set(bar.time, bar)
+    }
+    return Array.from(bars.values())
   }))
   const data = ([] as Bar[]).concat(...lists).sort((a,b) => a.time - b.time)
   if (!data.length) throw new Error('No more Gate price history')

@@ -4,6 +4,7 @@ import { PRODUCTS_EXPIRES_AFTER } from '@/utils/constants'
 import { getApiUrl } from '../utils/helpers'
 import aggregatorService from './aggregatorService'
 import workspacesService from './workspacesService'
+import { getGateProductGroups, gateCatalogNeedsRefresh, extendHistoryMarkets } from './gateHistory'
 
 const COINBASE_INTX_REGEX = /-INTX$/
 const BITFINEX_PERP_REGEX = /F0$/
@@ -250,6 +251,37 @@ export async function getStoredProductsOrFetch(
   let productsStorage: ProductsStorage
   let productsData: ProductsData
 
+  if (exchangeId === 'GATEIO') {
+    const old = await getExchangeStoredProductsData(exchangeId)
+    const groups = await getGateProductGroups(forceFetch)
+    if (groups.some(rows => rows.length)) {
+      const formatted = await aggregatorService.dispatchAsync({
+        op: 'formatExchangeProducts', data: { exchangeId, response: groups }
+      }) as any
+      if (formatted && Array.isArray(formatted.products)) {
+        // Keep known previous groups if one source is temporarily unavailable.
+        const previous = old && old.data as any
+        const groupFor = (symbol: string) => symbol.endsWith('-SPOT') ? 0 : symbol.endsWith('_USDT') ? 1 : 2
+        if (previous && Array.isArray(previous.products)) {
+          for (const symbol of previous.products) {
+            if (!groups[groupFor(symbol)].length && !formatted.products.includes(symbol)) {
+              if (!symbol.endsWith('-SPOT')) {
+                const multiplier = previous.specs && previous.specs[symbol]
+                if (!Number.isFinite(multiplier) || multiplier <= 0) continue
+                formatted.specs[symbol] = multiplier
+              }
+              formatted.products.push(symbol)
+            }
+          }
+        }
+        delete indexedProducts[exchangeId]
+        await saveExchangeProductsData(exchangeId, formatted)
+        return formatted
+      }
+    }
+    return old ? old.data : null
+  }
+
   if (
     forceFetch ||
     !(productsStorage = await getExchangeStoredProductsData(exchangeId)) ||
@@ -290,6 +322,11 @@ export async function getExchangeSymbols(
 
   const data = await requestExchangeProductsData(exchangeId, forceFetch)
 
+  if (exchangeId === 'GATEIO') {
+    const historical = await extendHistoryMarkets(store.state.app.historicalMarkets)
+    store.commit('app/SET_HISTORICAL_MARKETS', historical)
+  }
+
   if (data) {
     if (Array.isArray(data)) {
       symbols = data
@@ -311,6 +348,19 @@ export function parseMarket(market: string) {
 
 export function getMarketProduct(exchangeId, symbol, noStable?: boolean) {
   const id = exchangeId + ':' + symbol
+
+  // Gate provides explicit base/quote delimiters. Do not guess them from length.
+  if (exchangeId === 'GATEIO') {
+    const spot = /-SPOT$/.test(symbol)
+    const pair = symbol.replace(/-SPOT$/, '')
+    const split = pair.lastIndexOf('_')
+    if (split > 0 && split < pair.length - 1) {
+      const base = pair.slice(0, split).toUpperCase()
+      const quote = pair.slice(split + 1).toUpperCase()
+      return { id, base, quote, pair: symbol, local: noStable ? stripStablePair(base + quote) : base + quote,
+        exchange: exchangeId, type: spot ? 'spot' : 'perp' }
+    }
+  }
 
   let type = 'spot'
 
@@ -543,7 +593,7 @@ export async function ensureIndexedProducts(filter?: {
     if (
       (filter && !filter[exchangeId]) ||
       store.state.exchanges[exchangeId].disabled === true ||
-      indexedProducts[exchangeId]
+      (indexedProducts[exchangeId] && !(exchangeId === 'GATEIO' && gateCatalogNeedsRefresh()))
     ) {
       continue
     }

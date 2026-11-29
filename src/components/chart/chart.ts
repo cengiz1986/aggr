@@ -2478,7 +2478,7 @@ export default class Chart {
       }
 
       rangeToFetch = {
-        from: rightTime - timeframe * (gateFallback && !alreadyHasData ? 300 : 20),
+        from: rightTime - timeframe * (gateFallback && !alreadyHasData ? 1000 : 20),
         to: rightTime
       }
     } else {
@@ -2549,7 +2549,13 @@ export default class Chart {
           title: 'Gate price history unavailable for this range. Live trades can continue.',
           type: 'warning', timeout: 10000
         })
-        this.hasReachedEnd = true
+        // A transient Gate failure must not permanently disable scrolling.
+        if (gateFallback) {
+          this.previousLogicalRange = null
+          this.hasReachedEnd = /No more Gate price history/.test(String(err))
+        } else {
+          this.hasReachedEnd = true
+        }
       })
       .then(() => {
         if (!stillCurrent()) return
@@ -2633,7 +2639,8 @@ export default class Chart {
       }
     }
 
-    const barsToLoad =
+    const gateFallback = this.historicalMarkets.length && this.historicalMarkets.every(isGateFallback)
+    const barsToLoad = gateFallback ? 1000 :
       Math.round(
         Math.min(Math.abs(visibleLogicalRange.from) + indicatorLength, 500)
       ) + 1
