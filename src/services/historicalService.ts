@@ -9,6 +9,7 @@ import EventEmitter from 'eventemitter3'
 
 import store from '../store'
 import { parseMarket } from './productsService'
+import { fetchGateHistory, isGateFallback } from './gateHistory'
 
 export type InitialPrices = { [market: string]: number }
 
@@ -30,9 +31,12 @@ class HistoricalService extends EventEmitter {
   }
 
   filterOutUnavailableMarkets(markets: string[]) {
-    return markets.filter(
+    const available = markets.filter(
       market => store.state.app.historicalMarkets.indexOf(market) !== -1
     )
+    // Keep native AGGR history intact; never mix price-only with native flow history.
+    const native = available.filter(market => !isGateFallback(market))
+    return native.length ? native : available
   }
 
   getApiUrl(from, to, timeframe, markets) {
@@ -51,6 +55,9 @@ class HistoricalService extends EventEmitter {
     timeframe: number,
     markets: string[]
   ): Promise<HistoricalResponse> {
+    if (markets.length && markets.every(isGateFallback)) {
+      return fetchGateHistory(from, to, timeframe, markets)
+    }
     const url = this.getApiUrl(from, to, timeframe, markets)
 
     if (this.promisesOfData[url]) {

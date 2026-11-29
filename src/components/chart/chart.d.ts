@@ -1,6 +1,7 @@
 import { ISeriesApi, SeriesOptions } from 'lightweight-charts'
 
 export interface Bar {
+  priceOnly?: boolean
   vbuy?: number
   vsell?: number
   cbuy?: number

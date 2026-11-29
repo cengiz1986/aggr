@@ -5,6 +5,7 @@ import { ActionTree, GetterTree, Module, MutationTree } from 'vuex'
 import { ModulesState } from '.'
 import TimeframeDialog from '../components/TimeframeDialog.vue'
 import { getApiSupportedMarkets } from '../services/productsService'
+import { extendHistoryMarkets } from '../services/gateHistory'
 
 export interface Notice {
   id?: string
@@ -195,7 +196,7 @@ const actions = {
     commit('TOGGLE_SEARCH', false)
   },
   async getApiSupportedPairs({ commit }) {
-    const markets = await getApiSupportedMarkets()
+    const markets = await extendHistoryMarkets(await getApiSupportedMarkets())
     commit('SET_HISTORICAL_MARKETS', markets)
   }
 } as ActionTree<AppState, ModulesState>

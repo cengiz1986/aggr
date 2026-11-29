@@ -1,0 +1,23 @@
+name: CINO Gate history validation
+on:
+  push:
+    branches: [cino-gate-history]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: node --test tests/gate-history.test.cjs
+      - run: npm run build -- --mode github
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cino-aggr-web
+          path: dist

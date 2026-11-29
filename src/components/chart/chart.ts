@@ -50,6 +50,7 @@ import historicalService, {
   HistoricalResponse
 } from '@/services/historicalService'
 
+import { isGateFallback, supportsGateTimeframe } from '@/services/gateHistory'
 import seriesUtils from '@/components/chart/serieUtils'
 
 import ChartCache, { Chunk } from '@/components/chart/cache'
@@ -1345,6 +1346,7 @@ export default class Chart {
     let temporaryRenderer: Renderer
 
     let barCount = 0
+    let priceOnlyBucket = false
 
     for (let i = 0; i <= bars.length; i++) {
       const bar = bars[i]
@@ -1361,7 +1363,11 @@ export default class Chart {
 
           to = temporaryRenderer.timestamp
 
-          const computedBar = this.computeBar(temporaryRenderer, indicatorsIds)
+          const priceIds = this.loadedIndicators.filter(a => a.id === 'price' || a.libraryId === 'price').map(a => a.id)
+          const allowedIds = indicatorsIds ? priceIds.filter(id => indicatorsIds.indexOf(id) !== -1) : priceIds
+          const computedBar = priceOnlyBucket
+            ? (allowedIds.length ? this.computeBar(temporaryRenderer, allowedIds) : {})
+            : this.computeBar(temporaryRenderer, indicatorsIds)
 
           for (const id in computedBar) {
             if (
@@ -1385,6 +1391,7 @@ export default class Chart {
           break
         }
 
+        priceOnlyBucket = false
         barCount++
 
         if (temporaryRenderer) {
@@ -1420,6 +1427,7 @@ export default class Chart {
         }
       }
 
+      priceOnlyBucket = priceOnlyBucket || !!bar.priceOnly
       const marketKey = bar.exchange + ':' + bar.pair
 
       const isActive = this.marketsFilters[marketKey]
@@ -2437,6 +2445,8 @@ export default class Chart {
       return
     }
 
+    const gateFallback = this.historicalMarkets.every(isGateFallback)
+    if (gateFallback && !supportsGateTimeframe(timeframe)) return
     const visibleRange = this.getVisibleRange() as TimeRange
 
     let rangeToFetch
@@ -2454,7 +2464,7 @@ export default class Chart {
       }
 
       rangeToFetch = {
-        from: rightTime - timeframe * 20,
+        from: rightTime - timeframe * (gateFallback && !alreadyHasData ? 300 : 20),
         to: rightTime
       }
     } else {
@@ -2502,7 +2512,14 @@ export default class Chart {
         timeframe,
         this.historicalMarkets
       )
-      .then(results => this.onHistorical(results))
+      .then(results => {
+        if (gateFallback) store.dispatch('app/showNotice', {
+          id: 'gate-price-only-' + this.paneId,
+          title: 'Gate history: price candles only. CVD, volume delta and liquidations start with live data.',
+          type: 'info', timeout: 15000
+        })
+        return this.onHistorical(results)
+      })
       .catch(err => {
         console.error(err)
 
