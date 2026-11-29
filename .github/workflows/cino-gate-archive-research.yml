@@ -1,0 +1,20 @@
+name: CINO Gate archive research
+on:
+  push:
+    branches: [cino-gate-archive-research]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: node --check research/gate-archive-worker.mjs
+      - run: node --test tests/gate-history.test.cjs tests/gate-archive.test.cjs
+      - run: npm run build -- --mode github

@@ -155,6 +155,15 @@ export async function fetchGateHistory(from: number, to: number, timeframe: numb
     const symbol = spot ? pair.slice(0, -5) : pair
     const bars = new Map<number, Bar>()
     for (const range of pages) {
+      // Research preview only: use verified monthly AKE futures archive for an
+      // explicitly requested October window. Never jump across unavailable dates.
+      if (canUseArchive(market, timeframe, range.from, range.to)) {
+        const archive = await fetchArchivePage(range.from, range.to)
+        const batch = convertGateCandles(archive, market, range.from, range.to, timeframe)
+        for (const bar of batch) bars.set(bar.time, bar)
+        if (!batch.length) break
+        continue
+      }
       const query = new URLSearchParams({type: spot ? 'spot' : 'futures', symbol, interval: intervals[timeframe], from: String(range.from), to: String(range.to)})
       let data
       try { data = await getJson('/candles?' + query.toString()) }
@@ -174,4 +183,26 @@ export async function fetchGateHistory(from: number, to: number, timeframe: numb
     if (!(market in initialPrices)) initialPrices[market] = bar.close
   }
   return { data, from: data[0].time, to: data[data.length-1].time, initialPrices }
+}
+
+const ARCHIVE_BASE = 'https://cino-aggr-archive-research.cengiz-canbal-gc.workers.dev'
+export function canUseArchive(market: string, tf: number, from: number, to: number) {
+  return market === 'GATEIO:AKE_USDT' && tf === 60 &&
+    Number.isInteger(from) && Number.isInteger(to) &&
+    from >= 1790812800 && to < 1793491200 && to >= from && from % 60 === 0 &&
+    Math.floor((to - from) / 60) < 1000
+}
+export async function fetchArchivePage(from: number, to: number) {
+  const end = Math.floor(to / 60) * 60 + 60
+  const query = new URLSearchParams({month:'202610',symbol:'AKE_USDT',from:String(from),to:String(end)})
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 20000)
+  try {
+    const response = await fetch(ARCHIVE_BASE + '/candles?' + query.toString(), {signal:controller.signal})
+    if (!response.ok) throw new Error('Archive HTTP ' + response.status)
+    const json = await response.json()
+    if (!json.complete || !Array.isArray(json.candles) || json.candles.length !== (end-from)/60)
+      throw new Error('Incomplete archive page')
+    return json.candles
+  } finally {clearTimeout(timer)}
 }
