@@ -232,7 +232,7 @@ export default class Chart {
     this.marketsFilters = marketsFilters
     this.marketsIndexes = Object.keys(marketsIndexes)
     this.historicalMarkets =
-      historicalService.filterOutUnavailableMarkets(markets)
+      historicalService.filterOutUnavailableMarkets(markets.filter(market => marketsFilters[market]))
     this.isPrepending = this.marketsIndexes.length > 1 || this.type !== 'time'
     this.mainIndex = this.marketsIndexes
       .reduce((acc, index) => {
@@ -1347,6 +1347,13 @@ export default class Chart {
 
     let barCount = 0
     let priceOnlyBucket = false
+    // Imported workspaces can give the native Price indicator an arbitrary id.
+    const priceIds = this.loadedIndicators.filter(a =>
+      a.id === 'price' || a.libraryId === 'price' ||
+      (a.model && a.model.plots.some(plot => plot.type === 'candlestick')) ||
+      /\bplotcandlestick\s*\(/i.test(a.script || '')
+    ).map(a => a.id)
+    const allowedIds = indicatorsIds ? priceIds.filter(id => indicatorsIds.indexOf(id) !== -1) : priceIds
 
     for (let i = 0; i <= bars.length; i++) {
       const bar = bars[i]
@@ -1363,8 +1370,6 @@ export default class Chart {
 
           to = temporaryRenderer.timestamp
 
-          const priceIds = this.loadedIndicators.filter(a => a.id === 'price' || a.libraryId === 'price').map(a => a.id)
-          const allowedIds = indicatorsIds ? priceIds.filter(id => indicatorsIds.indexOf(id) !== -1) : priceIds
           const computedBar = priceOnlyBucket
             ? (allowedIds.length ? this.computeBar(temporaryRenderer, allowedIds) : {})
             : this.computeBar(temporaryRenderer, indicatorsIds)
@@ -2413,6 +2418,7 @@ export default class Chart {
 
   restart() {
     this.destroy()
+    this.isLoading = false
     this.initialize()
   }
 
@@ -2446,7 +2452,14 @@ export default class Chart {
     }
 
     const gateFallback = this.historicalMarkets.every(isGateFallback)
-    if (gateFallback && !supportsGateTimeframe(timeframe)) return
+    if (gateFallback && !supportsGateTimeframe(timeframe)) {
+      store.dispatch('app/showNotice', {
+        id: 'gate-timeframe-' + this.paneId,
+        title: 'Gate history is available from 1m. Choose 1m, 5m, 15m, 30m, 1h or 4h. Live trades remain available.',
+        type: 'info', timeout: 12000
+      })
+      return
+    }
     const visibleRange = this.getVisibleRange() as TimeRange
 
     let rangeToFetch
@@ -2457,8 +2470,9 @@ export default class Chart {
       if (alreadyHasData) {
         rightTime = this.chartCache.cacheRange.from
       } else if (visibleRange && visibleRange.from) {
-        rightTime =
-          visibleRange.from + store.state.settings.timezoneOffset / 1000
+        rightTime = gateFallback
+          ? visibleRange.from
+          : visibleRange.from + store.state.settings.timezoneOffset / 1000
       } else {
         rightTime = Date.now() / 1000
       }
@@ -2504,6 +2518,12 @@ export default class Chart {
     })
 
     this.isLoading = true
+    const requestedChart = this.chartInstance
+    const requestedTimeframe = this.timeframe
+    const requestedMarkets = this.historicalMarkets.join('+')
+    const stillCurrent = () => this.chartInstance === requestedChart &&
+      this.timeframe === requestedTimeframe &&
+      this.historicalMarkets.join('+') === requestedMarkets
 
     return historicalService
       .fetch(
@@ -2513,6 +2533,7 @@ export default class Chart {
         this.historicalMarkets
       )
       .then(results => {
+        if (!stillCurrent()) return
         if (gateFallback) store.dispatch('app/showNotice', {
           id: 'gate-price-only-' + this.paneId,
           title: 'Gate history: price candles only. CVD, volume delta and liquidations start with live data.',
@@ -2521,14 +2542,21 @@ export default class Chart {
         return this.onHistorical(results)
       })
       .catch(err => {
+        if (!stillCurrent()) return
         console.error(err)
-
+        if (gateFallback) store.dispatch('app/showNotice', {
+          id: 'gate-history-error-' + this.paneId,
+          title: 'Gate price history unavailable for this range. Live trades can continue.',
+          type: 'warning', timeout: 10000
+        })
         this.hasReachedEnd = true
       })
       .then(() => {
+        if (!stillCurrent()) return
         store.dispatch('app/hideNotice', 'fetching-' + this.paneId)
 
         setTimeout(() => {
+          if (!stillCurrent()) return
           this.isLoading = false
 
           this.fetchMore(
@@ -2560,6 +2588,7 @@ export default class Chart {
   }
 
   async fetchMore(visibleLogicalRange) {
+    if (!visibleLogicalRange || !this.activeRenderer || !this.chartCache.cacheRange.from) return
     const logicalRangeId = `${visibleLogicalRange.from},${visibleLogicalRange.to}`
 
     if (this.isLoading) {
