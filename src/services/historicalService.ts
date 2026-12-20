@@ -9,7 +9,7 @@ import EventEmitter from 'eventemitter3'
 
 import store from '../store'
 import { parseMarket } from './productsService'
-import { fetchGateHistory, isGateFallback } from './gateHistory'
+import { fetchGateHistory, isGateFallback, isAkeHistoryMarket } from './gateHistory'
 
 export type InitialPrices = { [market: string]: number }
 
@@ -32,7 +32,7 @@ class HistoricalService extends EventEmitter {
 
   filterOutUnavailableMarkets(markets: string[]) {
     const available = markets.filter(
-      market => store.state.app.historicalMarkets.indexOf(market) !== -1
+      market => isAkeHistoryMarket(market) || store.state.app.historicalMarkets.indexOf(market) !== -1
     )
     // Keep native AGGR history intact; never mix price-only with native flow history.
     const native = available.filter(market => !isGateFallback(market))
@@ -104,11 +104,9 @@ class HistoricalService extends EventEmitter {
 
         throw err
       })
-      .then(data => {
-        store.commit('app/TOGGLE_LOADING', false)
+      .finally(() => {
         delete this.promisesOfData[url]
-
-        return data
+        store.commit('app/TOGGLE_LOADING', false)
       })
 
     return this.promisesOfData[url]
@@ -261,7 +259,7 @@ class HistoricalService extends EventEmitter {
       if (data[i].time === firstBarTimestamp) {
         const marketIndex = markets.indexOf(data[i].market)
 
-        markets.splice(marketIndex, 1)
+        if (marketIndex !== -1) markets.splice(marketIndex, 1)
       }
 
       const [exchange, pair] = parseMarket(data[i].market)

@@ -50,7 +50,7 @@ import historicalService, {
   HistoricalResponse
 } from '@/services/historicalService'
 
-import { isGateFallback, supportsGateTimeframe } from '@/services/gateHistory'
+import { isGateFallback, supportsGateTimeframe, isAkeHistoryMarket } from '@/services/gateHistory'
 import seriesUtils from '@/components/chart/serieUtils'
 
 import ChartCache, { Chunk } from '@/components/chart/cache'
@@ -126,7 +126,8 @@ export default class Chart {
 
   private activeChunk: Chunk
   private queuedTrades: Trade[] = []
-  private historicalMarkets: string[]
+  private historicalMarkets: string[] = []
+  private historyGeneration = 0
   private seriesIndicatorsMap: { [serieId: string]: IndicatorReference } = {}
   private previousLogicalRange: string
   private axis: { top: number; left: number; right: number; time: number } = {
@@ -164,8 +165,10 @@ export default class Chart {
     this.setupRecycle()
     this.setTimeframe(store.state[this.paneId].timeframe)
     this.setTimezoneOffset(store.state.settings.timezoneOffset)
-    this.refreshMarkets()
-    this.fetch()
+    const initialChart = this.chartInstance
+    this.refreshMarkets().then(() => {
+      if (this.chartInstance === initialChart && !this.isLoading) this.fetch()
+    }).catch(error => console.error('Initial chart history failed', error))
 
     aggregatorService.on('decimals', this._refreshDecimalsHandler)
 
@@ -183,6 +186,7 @@ export default class Chart {
         this._promiseOfMarkets = waitForStateMutation(
           state => state.app.isExchangesReady
         ).then(this.refreshMarkets.bind(this))
+        return this._promiseOfMarkets
       } else {
         return this._promiseOfMarkets
       }
@@ -978,6 +982,8 @@ export default class Chart {
   clear() {
     console.log(`[chart/${this.paneId}/controller] clear`)
 
+    this.historyGeneration++
+    this.isLoading = false
     this.chartCache.clear()
     this.clearData()
     this.clearChart()
@@ -2433,7 +2439,7 @@ export default class Chart {
     const alreadyHasData =
       this.chartCache.cacheRange && this.chartCache.cacheRange.from
 
-    if (!this.historicalMarkets.length) {
+    if (!this.historicalMarkets.length || this.isLoading || this.type !== 'time') {
       return
     }
 
@@ -2452,6 +2458,7 @@ export default class Chart {
     }
 
     const gateFallback = this.historicalMarkets.every(isGateFallback)
+    const akeHistory = this.historicalMarkets.every(isAkeHistoryMarket)
     if (gateFallback && !supportsGateTimeframe(timeframe)) {
       store.dispatch('app/showNotice', {
         id: 'gate-timeframe-' + this.paneId,
@@ -2469,7 +2476,7 @@ export default class Chart {
 
       if (alreadyHasData) {
         rightTime = this.chartCache.cacheRange.from
-      } else if (visibleRange && visibleRange.from) {
+      } else if (!akeHistory && visibleRange && visibleRange.from) {
         rightTime = gateFallback
           ? visibleRange.from
           : visibleRange.from + store.state.settings.timezoneOffset / 1000
@@ -2478,7 +2485,7 @@ export default class Chart {
       }
 
       rangeToFetch = {
-        from: rightTime - timeframe * (gateFallback && !alreadyHasData ? 1000 : 20),
+        from: rightTime - timeframe * (akeHistory || (gateFallback && !alreadyHasData) ? 1000 : 20),
         to: rightTime
       }
     } else {
@@ -2519,9 +2526,11 @@ export default class Chart {
 
     this.isLoading = true
     const requestedChart = this.chartInstance
+    const requestedGeneration = this.historyGeneration
     const requestedTimeframe = this.timeframe
     const requestedMarkets = this.historicalMarkets.join('+')
     const stillCurrent = () => this.chartInstance === requestedChart &&
+      this.historyGeneration === requestedGeneration &&
       this.timeframe === requestedTimeframe &&
       this.historicalMarkets.join('+') === requestedMarkets
 
@@ -2539,6 +2548,13 @@ export default class Chart {
           title: 'Gate history: price candles only. CVD, volume delta and liquidations start with live data.',
           type: 'info', timeout: 15000
         })
+        // Live trades may have arrived while REST history was loading. Never
+        // overlap the live cache or replace live trade-flow bars with price-only bars.
+        if (akeHistory && this.chartCache.cacheRange.from) {
+          const data = results.data.filter(bar => bar.time < this.chartCache.cacheRange.from)
+          if (!data.length) return
+          results = {...results, data, from: data[0].time, to: data[data.length - 1].time}
+        }
         return this.onHistorical(results)
       })
       .catch(err => {
@@ -2565,7 +2581,7 @@ export default class Chart {
           if (!stillCurrent()) return
           this.isLoading = false
 
-          this.fetchMore(
+          if (!akeHistory || range) this.fetchMore(
             this.chartInstance.timeScale().getVisibleLogicalRange()
           )
         }, 200)

@@ -8,7 +8,10 @@ const intervals: { [seconds: number]: string } = {
   14400: '4h', 28800: '8h', 86400: '1d'
 }
 const fallback = new Set<string>()
-export const isGateFallback = (market: string) => fallback.has(market)
+// AKE history must not depend on the unrelated full-exchange product catalog.
+export const isAkeHistoryMarket = (market: string) =>
+  market === 'GATEIO:AKE_USDT' || market === 'GATEIO:AKE_USDT-SPOT'
+export const isGateFallback = (market: string) => isAkeHistoryMarket(market) || fallback.has(market)
 export const supportsGateTimeframe = (seconds: number) => !!intervals[seconds]
 
 async function getJson(path: string) {
@@ -99,12 +102,12 @@ export async function getGateProductGroups(force = false): Promise<any[][]> {
 }
 
 export async function extendHistoryMarkets(native: string[]): Promise<string[]> {
-  const original = Array.isArray(native) ? native.filter(m => !fallback.has(m)) : []
+  const original = Array.isArray(native) ? native.filter(m => !isGateFallback(m)) : []
   const groups = await Promise.all((['spot','futures'] as GateKind[]).map(kind => getGateRawProducts(kind)))
   const list = groups[0].map(x => 'GATEIO:' + x.id + '-SPOT').concat(groups[1].map(x => 'GATEIO:' + x.name))
   fallback.clear()
   for (const market of list) if (original.indexOf(market) === -1) fallback.add(market)
-  return Array.from(new Set(original.concat(Array.from(fallback))))
+  return Array.from(new Set(original.concat(Array.from(fallback), ['GATEIO:AKE_USDT', 'GATEIO:AKE_USDT-SPOT'])))
 }
 
 export function planGatePages(from: number, to: number, tf: number, now = Date.now()) {
@@ -145,6 +148,32 @@ export function convertGateCandles(candles: any[], market: string, from: number,
   return Array.from(result.values()).sort((a,b) => a.time - b.time)
 }
 
+// Gate official public REST directly; exact OHLC only, no inferred trade flow.
+export async function fetchDirectAkeCandles(market: string, range: {from: number; to: number}, timeframe: number): Promise<any[]> {
+  if (!isAkeHistoryMarket(market) || !supportsGateTimeframe(timeframe)) throw new Error('Unsupported AKE history')
+  const spot = market.endsWith('-SPOT')
+  const path = spot ? '/spot/candlesticks' : '/futures/usdt/candlesticks'
+  const q = new URLSearchParams({interval: intervals[timeframe], from: String(range.from), to: String(range.to)})
+  q.set(spot ? 'currency_pair' : 'contract', 'AKE_USDT')
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 12000)
+  try {
+    const response = await fetch('https://api.gateio.ws/api/v4' + path + '?' + q.toString(), {signal: controller.signal})
+    if (!response.ok) throw new Error('Gate direct candles HTTP ' + response.status)
+    const rows = await response.json()
+    if (!Array.isArray(rows)) throw new Error('Invalid Gate direct candles')
+    return rows.map(row => {
+      if (spot && !Array.isArray(row)) return null
+      if (!spot && (!row || Array.isArray(row) || typeof row !== 'object')) return null
+      const time = Number(spot ? row[0] : row.t)
+      const ended = Number.isFinite(time) && time + timeframe <= Date.now() / 1000
+      return spot
+        ? {time, open: row[5], high: row[3], low: row[4], close: row[2], closed: ended && (row[7] === true || row[7] === 'true')}
+        : {time, open: row.o, high: row.h, low: row.l, close: row.c, closed: ended}
+    }).filter(Boolean)
+  } finally { clearTimeout(timer) }
+}
+
 export async function fetchGateHistory(from: number, to: number, timeframe: number, markets: string[]): Promise<HistoricalResponse> {
   const pages = planGatePages(from, to, timeframe)
   if (!pages.length || !supportsGateTimeframe(timeframe)) throw new Error('Gate history: unsupported or empty range')
@@ -154,13 +183,23 @@ export async function fetchGateHistory(from: number, to: number, timeframe: numb
     const spot = pair.endsWith('-SPOT')
     const symbol = spot ? pair.slice(0, -5) : pair
     const bars = new Map<number, Bar>()
-    for (const range of pages) {
+    for (const range of (isAkeHistoryMarket(market) ? pages.slice(0, 1) : pages)) {
       const query = new URLSearchParams({type: spot ? 'spot' : 'futures', symbol, interval: intervals[timeframe], from: String(range.from), to: String(range.to)})
-      let data
-      try { data = await getJson('/candles?' + query.toString()) }
-      catch (_) { data = await getJson('/candles?' + query.toString()) }
-      if (!Array.isArray(data.candles)) throw new Error('Invalid Gate candles')
-      const batch = convertGateCandles(data.candles, market, range.from, range.to, timeframe)
+      let candles: any[]
+      if (isAkeHistoryMarket(market)) {
+        try { candles = await fetchDirectAkeCandles(market, range, timeframe) }
+        catch (_) {
+          const data = await getJson('/candles?' + query.toString())
+          candles = data.candles
+        }
+      } else {
+        let data
+        try { data = await getJson('/candles?' + query.toString()) }
+        catch (_) { data = await getJson('/candles?' + query.toString()) }
+        candles = data.candles
+      }
+      if (!Array.isArray(candles)) throw new Error('Invalid Gate candles')
+      const batch = convertGateCandles(candles, market, range.from, range.to, timeframe)
       if (!batch.length) break
       for (const bar of batch) bars.set(bar.time, bar)
     }
