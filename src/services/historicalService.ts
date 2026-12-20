@@ -94,14 +94,11 @@ class HistoricalService extends EventEmitter {
       })
       .catch(err => {
         handleFetchError(err)
-
         throw err
       })
-      .then(data => {
-        store.commit('app/TOGGLE_LOADING', false)
+      .finally(() => {
         delete this.promisesOfData[url]
-
-        return data
+        store.commit('app/TOGGLE_LOADING', false)
       })
 
     return this.promisesOfData[url]
@@ -254,7 +251,7 @@ class HistoricalService extends EventEmitter {
       if (data[i].time === firstBarTimestamp) {
         const marketIndex = markets.indexOf(data[i].market)
 
-        markets.splice(marketIndex, 1)
+        if (marketIndex !== -1) markets.splice(marketIndex, 1)
       }
 
       const [exchange, pair] = parseMarket(data[i].market)
